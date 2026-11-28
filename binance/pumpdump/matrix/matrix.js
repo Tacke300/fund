@@ -17,15 +17,15 @@ const MAX_DCA_LEVEL = 999999;
 const TREND_INDICATOR_CONFIG = {
     EMA_FAST: 10, EMA_SLOW: 25, EMA_TF: '5m',
     ST_ATR_PERIOD: 10, ST_MULTIPLIER: 3.0, ST_TF_1: '1m', ST_TF_2: '3m',
-    BREAKOUT_LOOKBACK: 10, BREAKOUT_TF: '1m', MIN_VOLATILITY_PCT: 1.0
+    BREAKOUT_LOOKBACK: 10, BREAKOUT_TF: '1m', MIN_VOLATILITY_PCT: 2.0
 };
 
 const SCAN_CONFIG = { THUONG: ['M1', 'M5'] };
-const ANTI_LIQUIDATION_LIMIT = 20;
+const ANTI_LIQUIDATION_LIMIT = 15;
 const MARGIN_PROTECT_LIMIT = 65;
 const MARGIN_RECOVER_LIMIT = 75;
 const API_MAX_PER_MIN = 2222;
-const API_LOW_SOFT_LIMIT = 1950;
+const API_LOW_SOFT_LIMIT = 1850;
 const API_NORMAL_SOFT_LIMIT = 2150;
 
 const binanceHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 64, family: 4 });
@@ -144,18 +144,28 @@ function calcSupertrend(highs, lows, closes, period = 10, multiplier = 3.0) {
 const directPublicApi = axios.create({ baseURL: 'https://fapi.binance.com', timeout: 12000, httpsAgent: binanceHttpsAgent });
 const klineCache = new Map();
 
+function getIntervalMs(interval) {
+    if (interval === '1m') return 60000;
+    if (interval === '3m') return 180000;
+    if (interval === '5m') return 300000;
+    return 60000;
+}
+
 async function fetchClosedKlines(symbol, interval, limit = 50, priority = 'LOW') {
     const cacheKey = `${symbol}_${interval}`;
     const cached = klineCache.get(cacheKey);
     const now = Date.now();
-    if (cached && (now - cached.time < 10000)) return cached.data;
-    if (isRateLimited() || (priority === 'LOW' && isApiSoftThrottled(API_LOW_SOFT_LIMIT))) return cached ? cached.data : null;
+    const bucket = Math.floor(now / getIntervalMs(interval));
+    if (cached && cached.bucket === bucket) return cached.data;
+    if (cached && (now - cached.time < 25000)) return cached.data;
+    if (isRateLimited() || (priority === 'LOW' && (isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused()))) return cached ? cached.data : null;
+
     for (let attempt = 1; attempt <= 2; attempt++) {
         try {
             const res = await directPublicApi.get(`/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`, { _apiPriority: priority });
             if (Array.isArray(res.data) && res.data.length > 5) {
                 const closedOnly = res.data.slice(0, -1);
-                klineCache.set(cacheKey, { data: closedOnly, time: Date.now() });
+                klineCache.set(cacheKey, { data: closedOnly, time: Date.now(), bucket: Math.floor(Date.now() / getIntervalMs(interval)) });
                 return closedOnly;
             }
         } catch (e) {
@@ -235,6 +245,7 @@ function unsubscribeInactivePositionKline1m(symbol) {
 }
 
 let rateLimitBannedUntil = 0;
+let softWeightPausedUntil = 0;
 let lastRateLimitStatus = 0;
 const apiRequestRecords = [];
 let totalApiRequestsSinceStart = 0;
@@ -276,13 +287,18 @@ function isApiSoftThrottled(limit = API_LOW_SOFT_LIMIT) {
     return st.reqCount1m >= limit || st.effectiveWeight1m >= limit;
 }
 
+function isSoftWeightPaused() {
+    return Date.now() < softWeightPausedUntil;
+}
+
 async function waitForApiSlot(priority = 'NORMAL', estimatedWeight = 1) {
     const cap = priority === 'HIGH' ? API_MAX_PER_MIN : (priority === 'LOW' ? API_LOW_SOFT_LIMIT : API_NORMAL_SOFT_LIMIT);
     for (let loops = 0; loops < 30; loops++) {
         const now = Date.now();
         pruneApiRecords(now);
         const st = getApiStats1m();
-        if (st.reqCount1m < cap && (st.effectiveWeight1m + estimatedWeight) <= API_MAX_PER_MIN) return true;
+        if (priority === 'LOW' && isSoftWeightPaused()) return false;
+        if (st.reqCount1m < cap && (st.effectiveWeight1m + estimatedWeight) <= (priority === 'HIGH' ? 2380 : API_MAX_PER_MIN)) return true;
         if (priority === 'LOW') return false;
         const oldestTime = apiRequestRecords.length > 0 ? apiRequestRecords[0].time : now;
         await new Promise(r => setTimeout(r, Math.min(2000, Math.max(150, (oldestTime + 60050) - now))));
@@ -296,7 +312,7 @@ function updatePinnedApiLog() {
     const timeStr = new Date().toLocaleTimeString('vi-VN', { hour12: false });
     let statusBadge = `<span style="color:#10b981;font-weight:bold;">AN TOÀN</span>`;
     if (isRateLimited()) statusBadge = `<span style="color:#f43f5e;font-weight:bold;">RATE LIMIT</span>`;
-    else if (st.reqCount1m >= API_LOW_SOFT_LIMIT || st.effectiveWeight1m >= API_LOW_SOFT_LIMIT) statusBadge = `<span style="color:#f59e0b;font-weight:bold;">ĐANG HÃM (&lt;${API_MAX_PER_MIN})</span>`;
+    else if (isSoftWeightPaused() || st.reqCount1m >= API_LOW_SOFT_LIMIT || st.effectiveWeight1m >= API_LOW_SOFT_LIMIT) statusBadge = `<span style="color:#f59e0b;font-weight:bold;">ĐANG HÃM (&lt;${API_MAX_PER_MIN})</span>`;
     const pinnedItem = { time: timeStr, msg: `📡 [API MONITOR] Request/1p: <b style="color:#38bdf8;">${st.reqCount1m}</b>/${API_MAX_PER_MIN} | Weight: <b style="color:#facc15;">${st.effectiveWeight1m}</b>/${API_MAX_PER_MIN} | Tổng: <b>${st.totalApiRequests}</b> | ${statusBadge}`, type: 'open', botId: bot.id, isPinnedApiLog: true };
     if (bot.status.botLogs[0]?.isPinnedApiLog) bot.status.botLogs[0] = pinnedItem;
     else {
@@ -321,6 +337,9 @@ function handleRateLimit(status, headers = {}, data = {}) {
 }
 
 const liveMarkPrices = new Map();
+const ticker24hMap = new Map();
+let lastTickerWsUpdate = 0;
+let lastMarkPriceWsUpdate = 0;
 const recentTradePnL = new Map();
 const fundingRateVerifyCache = new Map();
 const recentlyClosedTargets = new Map();
@@ -342,6 +361,8 @@ const symbolOpenCooldown = new Map();
 let walletCache = { data: { totalWalletBalance: "0", totalMarginBalance: "0", availableBalance: "0", totalUnrealizedProfit: "0" }, lastUpdate: 0, baseBotUnpnl: 0 };
 let walletLastRestUpdate = 0;
 let positionRiskCache = { data: null, lastUpdate: 0 };
+let positionRiskInFlight = null;
+let accountInFlight = null;
 let tickerCache = { data: {}, lastUpdate: 0 };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -364,14 +385,16 @@ function setupAxiosInterceptors(instance, defaultPriority = 'NORMAL') {
             const w = parseInt(res.headers?.['x-mbx-used-weight-1m'], 10);
             if (!isNaN(w)) {
                 binanceUsedWeight1m = { weight: w, time: Date.now() };
-                if (w > 2200) rateLimitBannedUntil = Math.max(rateLimitBannedUntil, Date.now() + 3000);
-                else if (w > 2050) rateLimitBannedUntil = Math.max(rateLimitBannedUntil, Date.now() + 1000);
+                if (w > 1950) softWeightPausedUntil = Math.max(softWeightPausedUntil, Date.now() + 5000);
             }
             return res;
         },
         (err) => {
             const w = parseInt(err.response?.headers?.['x-mbx-used-weight-1m'], 10);
-            if (!isNaN(w)) binanceUsedWeight1m = { weight: w, time: Date.now() };
+            if (!isNaN(w)) {
+                binanceUsedWeight1m = { weight: w, time: Date.now() };
+                if (w > 1950) softWeightPausedUntil = Math.max(softWeightPausedUntil, Date.now() + 5000);
+            }
             if (err.response?.status === 429 || err.response?.status === 418) handleRateLimit(err.response.status, err.response?.headers, err.response?.data);
             return Promise.reject(err);
         }
@@ -476,7 +499,7 @@ function getEffectiveMinPnlTpDcaDuong(botInst, b) {
 
 function verifySettledFundingFromBinance(b, settledTime) {
     setTimeout(async () => {
-        if (isRateLimited() || isApiSoftThrottled(API_LOW_SOFT_LIMIT)) return;
+        if (isRateLimited() || isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused()) return;
         try {
             const cacheKey = `${b.symbol}_${settledTime}`;
             let matchedItem = fundingRateVerifyCache.get(cacheKey);
@@ -507,7 +530,7 @@ function verifySettledFundingFromBinance(b, settledTime) {
 }
 
 async function backfillFundingHistory(b) {
-    if (!b || !b.symbol || !b.createdAt || isRateLimited() || isApiSoftThrottled(API_LOW_SOFT_LIMIT) || b.fundingBackfilled) return;
+    if (!b || !b.symbol || !b.createdAt || isRateLimited() || isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused() || b.fundingBackfilled) return;
     b.fundingBackfilled = true;
     try {
         const startTs = Number(b.createdAt), now = Date.now();
@@ -725,23 +748,58 @@ function recalculateAllActivePositions(botInst) {
     savePositionsToFile();
 }
 
-async function getCachedPositionRisk(botInst, maxAgeMs = 2000, priority = 'NORMAL') {
+async function getCachedPositionRisk(botInst, maxAgeMs = 4000, priority = 'NORMAL') {
     const now = Date.now();
     if (maxAgeMs > 0 && positionRiskCache.data && (now - positionRiskCache.lastUpdate < maxAgeMs)) return positionRiskCache.data;
     if (isRateLimited() && positionRiskCache.data && priority !== 'HIGH') return positionRiskCache.data;
-    try {
-        const data = await binancePrivate(botInst, '/fapi/v2/positionRisk', 'GET', {}, priority);
-        if (Array.isArray(data)) {
-            positionRiskCache = { data, lastUpdate: now };
-            return data;
+    if (positionRiskInFlight) return positionRiskInFlight;
+    positionRiskInFlight = (async () => {
+        try {
+            const data = await binancePrivate(botInst, '/fapi/v2/positionRisk', 'GET', {}, priority);
+            if (Array.isArray(data)) {
+                positionRiskCache = { data, lastUpdate: Date.now() };
+                return data;
+            }
+        } catch (e) { if (positionRiskCache.data) return positionRiskCache.data; }
+        return positionRiskCache.data || [];
+    })().finally(() => { positionRiskInFlight = null; });
+    return positionRiskInFlight;
+}
+
+async function getCachedAccount(botInst, maxAgeMs = 15000, priority = 'NORMAL') {
+    const now = Date.now();
+    if (maxAgeMs > 0 && walletCache.data && walletCache.data.availableBalance !== "0" && (now - walletLastRestUpdate < maxAgeMs)) return walletCache.data;
+    if (accountInFlight) return accountInFlight;
+    accountInFlight = (async () => {
+        try {
+            const acc = await binancePrivate(botInst, '/fapi/v2/account', 'GET', {}, priority);
+            if (acc) {
+                let botUnpnl = 0;
+                botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) botUnpnl += (p.pnl || 0); });
+                walletCache = {
+                    data: {
+                        totalWalletBalance: parseFloat(acc.totalWalletBalance || 0).toFixed(2),
+                        totalMarginBalance: parseFloat(acc.totalMarginBalance || 0).toFixed(2),
+                        availableBalance: parseFloat(acc.availableBalance || 0).toFixed(2),
+                        totalUnrealizedProfit: parseFloat(acc.totalUnrealizedProfit || 0).toFixed(2)
+                    },
+                    baseBotUnpnl: botUnpnl, lastUpdate: Date.now()
+                };
+                walletLastRestUpdate = Date.now();
+            }
+            return walletCache.data;
+        } catch (e) {
+            return walletCache.data;
         }
-    } catch (e) { if (positionRiskCache.data) return positionRiskCache.data; }
-    return positionRiskCache.data || [];
+    })().finally(() => { accountInFlight = null; });
+    return accountInFlight;
 }
 
 async function getCachedTickerPrice(symbol, maxAgeMs = 1500) {
     const wsData = liveMarkPrices.get(symbol);
     if (wsData && (Date.now() - wsData.time < 10000) && wsData.price > 0) return wsData.price;
+    const t24 = ticker24hMap.get(symbol);
+    if (t24 && (Date.now() - t24.time < 10000) && t24.price > 0) return t24.price;
     const now = Date.now();
     if (tickerCache.data[symbol] && (now - tickerCache.data[symbol].lastUpdate < maxAgeMs)) return tickerCache.data[symbol].price;
     if (isRateLimited() && wsData) return wsData.price;
@@ -843,7 +901,7 @@ async function restorePositionsFromExchange(botInst) {
             if (detectedMode === 'vol' && !hasOppActive) detectedMode = 'trend';
 
             let openTimestamp = now;
-            if (!isRateLimited() && !isApiSoftThrottled(API_LOW_SOFT_LIMIT)) {
+            if (!isRateLimited() && !isApiSoftThrottled(API_LOW_SOFT_LIMIT) && !isSoftWeightPaused()) {
                 try {
                     const trades = await binancePrivate(botInst, '/fapi/v1/userTrades', 'GET', { symbol: sym, limit: 20 }, 'LOW');
                     const openSide = side === 'LONG' ? 'BUY' : 'SELL';
@@ -883,7 +941,6 @@ async function restorePositionsFromExchange(botInst) {
         if (restoredCount > 0) {
             savePositionsToFile();
             recalculateAllActivePositions(botInst);
-            console.log(`✅ [RESTORE ENGINE] Khôi phục thành công ${restoredCount} vị thế từ sàn Binance vào Bot!`);
         }
     } catch (e) { console.error("Lỗi khi khôi phục vị thế từ sàn:", e.message); }
 }
@@ -932,8 +989,7 @@ async function binancePrivate(botInst, endpoint, method = 'GET', data = {}, prio
         const w = parseInt(response.headers?.['x-mbx-used-weight-1m'], 10);
         if (!isNaN(w)) {
             binanceUsedWeight1m = { weight: w, time: Date.now() };
-            if (w > 2200) rateLimitBannedUntil = Math.max(rateLimitBannedUntil, Date.now() + 3000);
-            else if (w > 2050) rateLimitBannedUntil = Math.max(rateLimitBannedUntil, Date.now() + 1000);
+            if (w > 1950) softWeightPausedUntil = Math.max(softWeightPausedUntil, Date.now() + 5000);
         }
         return response.data;
     } catch (e) {
@@ -1270,8 +1326,7 @@ async function executeClosePositionAndLog(botInst, b, markP, reasonStr, isPairCl
     }
 
     if (!isPairClose) {
-        const isExplicitSL = reasonStr.includes("SL") || reasonStr.includes("CẮT LỖ") || reasonStr.includes("ĐẢO CHIỀU") || reasonStr.includes("HẾT HẠN");
-        const logType = finalPnL >= 0 ? "tp" : (isExplicitSL ? "sl" : "sl");
+        const logType = finalPnL >= 0 ? "tp" : "sl";
         const pnlFormatted = formatPnlYellow(finalPnL);
         addBotLog(botInst, `🔒 [CHỐT ĐƠN ${logType.toUpperCase()} | ${reasonStr}] ${formatCoinName(b.symbol)} ${b.side} | [${(b.modeName || 'vol').toUpperCase()}] | PnL: ${pnlFormatted} | Margin: ${marginUsed.toFixed(2)}$ | Fee: ${feeVal.toFixed(2)}$ | FD: ${fdVal >= 0 ? '+' : ''}${fdVal.toFixed(2)}$ | Net PnL: ${pnlFormatted} | Đỉnh/Đáy: ${b.peakPrice ? formatPrice(b.peakPrice) : '--'} | Giá Lock: ${b.lockedTpPrice ? formatPrice(b.lockedTpPrice) : '--'} | Entry: ${formatPrice(b.avgEntry)} | Giá chốt: ${formatPrice(markP)}`, logType);
     }
@@ -1360,7 +1415,7 @@ async function priceMonitor(botInst) {
 
     try {
         const now = Date.now();
-        const posRisk = await getCachedPositionRisk(botInst, 1500, 'NORMAL');
+        const posRisk = await getCachedPositionRisk(botInst, 3000, 'NORMAL');
         if (!Array.isArray(posRisk) || posRisk.length === 0) return setTimeout(() => priceMonitor(botInst), 500);
 
         for (let [key, b] of Array.from(botInst.botActivePositions.entries())) {
@@ -1608,7 +1663,7 @@ async function openPosition(botInst, symbol, dcaData = null, forcedSide = 'LONG'
             currentPrice = await getCachedTickerPrice(symbol, 1000);
             margin = dcaData.margin;
             qty = Math.floor(((margin * info.maxLeverage) / currentPrice) / info.stepSize) * info.stepSize;
-            if (qty * currentPrice < actualMinNotional) qty = Math.ceil((actualMinNotional / currentPrice) / info.stepSize) * info.stepSize;
+            if (qty * currentPrice < actualMinNotional * 1.02) qty = Math.ceil(((actualMinNotional * 1.02) / currentPrice) / info.stepSize) * info.stepSize;
             qty = Number(qty.toFixed(info.quantityPrecision));
         } else {
             qty = sharedQty; margin = sharedMargin; currentPrice = sharedPrice;
@@ -1628,7 +1683,7 @@ async function openPosition(botInst, symbol, dcaData = null, forcedSide = 'LONG'
         const availBal = parseFloat(walletCache.data?.availableBalance || 0);
         if (availBal > 0 && ((qty * currentPrice) / info.maxLeverage) > availBal * 0.95) {
             let adjQty = Number((Math.floor(((availBal * 0.90 * info.maxLeverage) / currentPrice) / info.stepSize) * info.stepSize).toFixed(info.quantityPrecision));
-            if (adjQty * currentPrice >= actualMinNotional) qty = adjQty;
+            if (adjQty * currentPrice >= actualMinNotional * 0.98) qty = adjQty;
             else { addBotLog(botInst, `⚠️ [KHÔNG ĐỦ SỐ DƯ] Số dư khả dụng không đủ để mở/DCA ${formatCoinName(symbol)} ${side}`, "warn"); return; }
         }
 
@@ -1641,7 +1696,7 @@ async function openPosition(botInst, symbol, dcaData = null, forcedSide = 'LONG'
         for (let attempts = 1; attempts <= 5; attempts++) {
             const orderQtyStr = qty.toFixed(info.quantityPrecision);
             const orderQtyNum = parseFloat(orderQtyStr);
-            if (isNaN(orderQtyNum) || orderQtyNum <= 0 || orderQtyNum * currentPrice < actualMinNotional) {
+            if (isNaN(orderQtyNum) || orderQtyNum <= 0 || orderQtyNum * currentPrice < (info.minNotional || 5.0) * 0.98) {
                 throw new Error(`Khối lượng lệnh ${orderQtyStr} không đạt mức tối thiểu ${actualMinNotional}$`);
             }
             try {
@@ -1656,7 +1711,7 @@ async function openPosition(botInst, symbol, dcaData = null, forcedSide = 'LONG'
                 if (isLimitExceeded && attempts < 5 && !isTimeoutOrNetworkErr(orderErr)) {
                     const prevNotional = (qty * currentPrice).toFixed(1);
                     qty = Number((Math.floor((qty / 2) / info.stepSize) * info.stepSize).toFixed(info.quantityPrecision));
-                    if (qty * currentPrice >= actualMinNotional) {
+                    if (qty * currentPrice >= (info.minNotional || 5.0) * 0.98) {
                         addBotLog(botInst, `⚠️ [QUÁ GIỚI HẠN ${symbol}] Lỗi sàn (${errMsg}). Đang chia đôi khối lượng: ${prevNotional}$ ➔ ${(qty * currentPrice).toFixed(1)}$ (Thử lần ${attempts + 1})...`, "warn");
                         continue;
                     }
@@ -1752,40 +1807,26 @@ async function openPosition(botInst, symbol, dcaData = null, forcedSide = 'LONG'
 
 async function fetchBalanceAndCalcQty(botInst, symbol, currentPrice, useTrendMargin = false) {
     const info = sharedState.exchangeInfo[symbol];
-    const now = Date.now();
-    if (!walletCache.data || walletCache.data.availableBalance === "0" || (now - walletCache.lastUpdate > 15000)) {
-        const acc = await binancePrivate(botInst, '/fapi/v2/account', 'GET', {}, 'HIGH').catch(() => null);
-        if (acc) {
-            let botUnpnl = 0;
-            botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) botUnpnl += (p.pnl || 0); });
-            walletCache = {
-                data: {
-                    totalWalletBalance: parseFloat(acc.totalWalletBalance || 0).toFixed(2),
-                    totalMarginBalance: parseFloat(acc.totalMarginBalance || 0).toFixed(2),
-                    availableBalance: parseFloat(acc.availableBalance || 0).toFixed(2),
-                    totalUnrealizedProfit: parseFloat(acc.totalUnrealizedProfit || 0).toFixed(2)
-                },
-                baseBotUnpnl: botUnpnl, lastUpdate: now
-            };
-            walletLastRestUpdate = now;
-        }
-    }
-    if (!walletCache.data) return null;
-    const avail = parseFloat(walletCache.data.availableBalance || 0);
+    const accData = await getCachedAccount(botInst, 15000, 'HIGH');
+    if (!accData) return null;
+    const avail = parseFloat(accData.availableBalance || 0);
     const marginSetting = (useTrendMargin && botInst.botSettings.trendInvValue) ? botInst.botSettings.trendInvValue : (botInst.botSettings.invValue || "1%");
     const calculatedMargin = marginSetting.toString().includes('%') ? (avail * parseFloat(marginSetting) / 100) : parseFloat(marginSetting);
     const actualMinNotional = Math.max(MIN_NOTIONAL_FORCE, info.minNotional || MIN_NOTIONAL_FORCE);
     let finalQty = Math.floor(((calculatedMargin * info.maxLeverage) / currentPrice) / info.stepSize) * info.stepSize;
-    if (finalQty * currentPrice < actualMinNotional) finalQty = Math.ceil((actualMinNotional / currentPrice) / info.stepSize) * info.stepSize;
+    if (finalQty * currentPrice < actualMinNotional * 1.02) finalQty = Math.ceil(((actualMinNotional * 1.02) / currentPrice) / info.stepSize) * info.stepSize;
     finalQty = Number(finalQty.toFixed(info.quantityPrecision));
     return { finalQty, finalMargin: (finalQty * currentPrice) / info.maxLeverage };
 }
 
 async function openPositionPair(botInst, symbol, modeName = 'vol', extraLogInfo = '') {
     if (!botInst.botSettings.isRunning) { openingSymbols.delete(symbol); sharedState.pendingOrders.delete(symbol); return; }
-    const posRisk = await getCachedPositionRisk(botInst, 1000, 'NORMAL');
+    const posRisk = await getCachedPositionRisk(botInst, 3000, 'NORMAL');
     const hasManual = (posRisk || []).some(p => p.symbol === symbol && Math.abs(parseFloat(p.positionAmt)) > 0 && !botInst.botActivePositions.has(`${symbol}_${p.positionSide}`));
-    if (hasManual) { openingSymbols.delete(symbol); sharedState.pendingOrders.delete(symbol); return; }
+    if (hasManual) {
+        addBotLog(botInst, `⚠️ [BỎ QUA ${formatCoinName(symbol)}] Đang có vị thế thủ công trên sàn.`, "warn", `manual_skip_${symbol}`);
+        openingSymbols.delete(symbol); sharedState.pendingOrders.delete(symbol); return;
+    }
     if (botInst.botActivePositions.get(`${symbol}_LONG`) || botInst.botActivePositions.get(`${symbol}_SHORT`) || !sharedState.exchangeInfo[symbol]) { openingSymbols.delete(symbol); return; }
 
     delete sharedState.lastClosedPnl[`${symbol}_LONG`];
@@ -1819,7 +1860,7 @@ async function openPositionPair(botInst, symbol, modeName = 'vol', extraLogInfo 
 
 async function openPositionSingle(botInst, symbol, side = 'LONG', modeName = 'trend', extraLogInfo = '', indicatorSnapshot = null, volatilityInfo = '') {
     if (!botInst.botSettings.isRunning) { openingSymbols.delete(symbol); sharedState.pendingOrders.delete(symbol); return; }
-    const posRisk = await getCachedPositionRisk(botInst, 1000, 'NORMAL');
+    const posRisk = await getCachedPositionRisk(botInst, 3000, 'NORMAL');
     const hasManual = (posRisk || []).some(p => p.symbol === symbol && Math.abs(parseFloat(p.positionAmt)) > 0 && !botInst.botActivePositions.has(`${symbol}_${p.positionSide}`));
     if (hasManual || botInst.botActivePositions.get(`${symbol}_${side}`)) { openingSymbols.delete(symbol); sharedState.pendingOrders.delete(symbol); return; }
     if (!sharedState.exchangeInfo[symbol]) { openingSymbols.delete(symbol); return; }
@@ -1851,23 +1892,9 @@ async function openPositionSingle(botInst, symbol, side = 'LONG', modeName = 'tr
 let lastAccountRefreshTrigger = 0;
 function triggerAccountRefresh(botInst) {
     const now = Date.now();
-    if (now - lastAccountRefreshTrigger < 3000 || isRateLimited()) return;
+    if (now - lastAccountRefreshTrigger < 8000 || isRateLimited()) return;
     lastAccountRefreshTrigger = now;
-    binancePrivate(botInst, '/fapi/v2/account', 'GET', {}, botInst.botActivePositions.size > 0 ? 'HIGH' : 'NORMAL').then(acc => {
-        if (!acc) return;
-        let botUnpnl = 0;
-        botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) botUnpnl += (p.pnl || 0); });
-        walletCache = {
-            data: {
-                totalWalletBalance: parseFloat(acc.totalWalletBalance || 0).toFixed(2),
-                totalMarginBalance: parseFloat(acc.totalMarginBalance || 0).toFixed(2),
-                availableBalance: parseFloat(acc.availableBalance || 0).toFixed(2),
-                totalUnrealizedProfit: parseFloat(acc.totalUnrealizedProfit || 0).toFixed(2)
-            },
-            baseBotUnpnl: botUnpnl, lastUpdate: Date.now()
-        };
-        walletLastRestUpdate = Date.now();
-    }).catch(() => {});
+    getCachedAccount(botInst, 0, botInst.botActivePositions.size > 0 ? 'HIGH' : 'NORMAL').catch(() => {});
 }
 
 let isCheckingMargin = false;
@@ -1875,25 +1902,9 @@ async function checkMarginLimits(botInst) {
     if (!botInst.status.isReady || isCheckingMargin || (!botInst.botSettings.isRunning && botInst.botActivePositions.size === 0)) return;
     isCheckingMargin = true;
     try {
-        const now = Date.now();
-        const refreshInterval = botInst.botActivePositions.size > 0 ? 5000 : 25000;
-        if ((!walletCache.data || (now - walletLastRestUpdate > refreshInterval)) && !isRateLimited()) {
-            const acc = await binancePrivate(botInst, '/fapi/v2/account', 'GET', {}, botInst.botActivePositions.size > 0 ? 'HIGH' : 'NORMAL').catch(() => null);
-            if (acc) {
-                let botUnpnl = 0;
-                botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) botUnpnl += (p.pnl || 0); });
-                walletCache = {
-                    data: {
-                        totalWalletBalance: parseFloat(acc.totalWalletBalance || 0).toFixed(2),
-                        totalMarginBalance: parseFloat(acc.totalMarginBalance || 0).toFixed(2),
-                        availableBalance: parseFloat(acc.availableBalance || 0).toFixed(2),
-                        totalUnrealizedProfit: parseFloat(acc.totalUnrealizedProfit || 0).toFixed(2)
-                    },
-                    baseBotUnpnl: botUnpnl, lastUpdate: now
-                };
-                walletLastRestUpdate = now;
-            }
-        }
+        const refreshInterval = botInst.botActivePositions.size > 0 ? 15000 : 60000;
+        if (!isRateLimited()) await getCachedAccount(botInst, refreshInterval, botInst.botActivePositions.size > 0 ? 'HIGH' : 'NORMAL');
+
         if (walletCache.data && parseFloat(walletCache.data.totalMarginBalance) > 0) {
             let liveBotUnpnl = 0;
             botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) liveBotUnpnl += (p.pnl || 0); });
@@ -1948,24 +1959,10 @@ let lastStatusSelfHealTrigger = 0;
 async function buildStatusResponse(botInst) {
     const now = Date.now();
     if (now - walletLastRestUpdate > 30000 && !isRateLimited()) {
-        const acc = await binancePrivate(botInst, '/fapi/v2/account', 'GET', {}, 'NORMAL').catch(() => null);
-        if (acc) {
-            let botUnpnl = 0;
-            botInst.botActivePositions.forEach(p => { if (p.isBotOpened === true) botUnpnl += (p.pnl || 0); });
-            walletCache = {
-                data: {
-                    totalWalletBalance: parseFloat(acc.totalWalletBalance || 0).toFixed(2),
-                    totalMarginBalance: parseFloat(acc.totalMarginBalance || 0).toFixed(2),
-                    availableBalance: parseFloat(acc.availableBalance || 0).toFixed(2),
-                    totalUnrealizedProfit: parseFloat(acc.totalUnrealizedProfit || 0).toFixed(2)
-                },
-                baseBotUnpnl: botUnpnl, lastUpdate: now
-            };
-            walletLastRestUpdate = now;
-        }
+        await getCachedAccount(botInst, 30000, 'NORMAL').catch(() => {});
     }
 
-    if (botInst.status.isReady && (now - lastStatusSelfHealTrigger > 6000)) {
+    if (botInst.status.isReady && (now - lastStatusSelfHealTrigger > 10000)) {
         if ((sharedState.top24hList.length === 0 || sharedState.topFundingList.length === 0) && !isUpdatingMarketTables) {
             lastStatusSelfHealTrigger = now;
             updateMarketDataTables(3).catch(() => {});
@@ -1976,7 +1973,7 @@ async function buildStatusResponse(botInst) {
         }
     }
 
-    const posRisk = await getCachedPositionRisk(botInst, 1500, 'NORMAL') || [];
+    const posRisk = await getCachedPositionRisk(botInst, botInst.botActivePositions.size > 0 ? 5000 : 15000, 'NORMAL') || [];
     const formattedBlacklist = {};
     for (const [sym, expireTime] of Object.entries(sharedState.blackList)) {
         const rem = Math.floor((expireTime - now) / 1000);
@@ -2155,7 +2152,7 @@ appServer.post('/api/close_position', async (req, res) => {
 async function syncPositionsWithExchange() {
     try {
         if (bot.antiLiquidationCooldownUntil && Date.now() < bot.antiLiquidationCooldownUntil) return;
-        const posRisk = await getCachedPositionRisk(bot, 1500, 'NORMAL');
+        const posRisk = await getCachedPositionRisk(bot, 10000, 'NORMAL');
         if (!Array.isArray(posRisk)) return;
         const realActivePositions = posRisk.filter(p => Math.abs(parseFloat(p.positionAmt)) > 0);
         const activeKeysOnExchange = new Set(realActivePositions.map(p => `${p.symbol}_${p.positionSide}`));
@@ -2204,6 +2201,7 @@ function startMarkPriceStream() {
                 const list = JSON.parse(raw);
                 if (!Array.isArray(list)) return;
                 const now = Date.now();
+                lastMarkPriceWsUpdate = now;
                 for (const item of list) {
                     const sym = item.s, price = parseFloat(item.p);
                     liveMarkPrices.set(sym, { price, fundingRate: parseFloat(item.r || 0), nextFundingTime: parseInt(item.T || 0, 10), time: now });
@@ -2226,6 +2224,30 @@ function startMarkPriceStream() {
             markPriceReconnectTimer = setTimeout(startMarkPriceStream, 3000);
         });
     } catch (e) { markPriceReconnectTimer = setTimeout(startMarkPriceStream, 5000); }
+}
+
+let tickerWs = null, tickerReconnectTimer = null;
+function startTickerStream() {
+    if (tickerReconnectTimer) clearTimeout(tickerReconnectTimer);
+    try {
+        if (tickerWs) try { tickerWs.terminate(); } catch (e) {}
+        tickerWs = new WebSocket('wss://fstream.binance.com/ws/!ticker@arr');
+        tickerWs.on('open', () => console.log('✅ [WebSocket] Đã kết nối 24h Ticker Stream (!ticker@arr)'));
+        tickerWs.on('message', (raw) => {
+            try {
+                const list = JSON.parse(raw);
+                if (!Array.isArray(list)) return;
+                const now = Date.now();
+                lastTickerWsUpdate = now;
+                for (const t of list) {
+                    if (!t.s) continue;
+                    ticker24hMap.set(t.s, { price: parseFloat(t.c || 0), priceChangePercent: parseFloat(t.P || 0), time: now });
+                }
+            } catch (err) {}
+        });
+        tickerWs.on('error', () => {});
+        tickerWs.on('close', () => { tickerReconnectTimer = setTimeout(startTickerStream, 3000); });
+    } catch (e) { tickerReconnectTimer = setTimeout(startTickerStream, 5000); }
 }
 
 let userDataWs = null, userDataReconnectTimer = null, listenKeyKeepAliveTimer = null, currentListenKey = null;
@@ -2370,12 +2392,15 @@ async function evaluateTrendForSymbol(symbol, priority = 'LOW') {
 }
 
 let isCalculatingTrend = false;
+let trendTableInitialized = false;
+let trendTableHadError = false;
+
 async function calcTrendIndicatorsForAll(maxRetries = 3) {
     if (isCalculatingTrend) return false;
     const isInitialOrEmpty = sharedState.topTrendList.length === 0;
-    if (isRateLimited()) { addBotLog(bot, `⏳ [BẢNG TREND] Tạm hoãn cập nhật do Rate Limit.`, "warn", "trend_rl_wait"); return false; }
-    if (!isInitialOrEmpty && isApiSoftThrottled(API_LOW_SOFT_LIMIT)) { addBotLog(bot, `⏳ [BẢNG TREND] Tạm hoãn do ngưỡng hãm API (${API_LOW_SOFT_LIMIT}/1p).`, "warn", "trend_soft_wait"); return false; }
-    if (!sharedState.exchangeInfo) { addBotLog(bot, `⏳ [BẢNG TREND] Đang chờ ExchangeInfo để tạo bảng Trend...`, "warn", "trend_wait_exinfo"); return false; }
+    if (isRateLimited()) return false;
+    if (!isInitialOrEmpty && (isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused())) return false;
+    if (!sharedState.exchangeInfo) return false;
 
     isCalculatingTrend = true;
     const klinePriority = isInitialOrEmpty ? 'NORMAL' : 'LOW';
@@ -2400,26 +2425,33 @@ async function calcTrendIndicatorsForAll(maxRetries = 3) {
             }
         }
         const candidateSymbols = Array.from(candidateSet);
-        if (candidateSymbols.length === 0) { addBotLog(bot, `⚠️ [BẢNG TREND] Không có coin đạt minLev >= ${minLev}.`, "warn", "trend_no_cand"); return false; }
+        if (candidateSymbols.length === 0) return false;
 
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                addBotLog(bot, `📊 [BẢNG TREND] Đang quét & tạo bảng dữ liệu Trend (${candidateSymbols.length} coin, Lần ${attempt}/${maxRetries})...`, "open", (isInitialOrEmpty || attempt > 1) ? null : "trend_progress_start");
+                if (!trendTableInitialized || trendTableHadError || attempt > 1) {
+                    addBotLog(bot, `📊 [BẢNG TREND] Đang quét & tạo bảng dữ liệu Trend (${candidateSymbols.length} coin, Lần ${attempt}/${maxRetries})...`, "open");
+                }
                 const results = [];
                 for (const sym of candidateSymbols) {
-                    if (!isInitialOrEmpty && isApiSoftThrottled(API_LOW_SOFT_LIMIT)) break;
+                    if (!isInitialOrEmpty && (isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused())) break;
                     const res = await evaluateTrendForSymbol(sym, klinePriority);
                     if (res) results.push(res);
-                    await new Promise(r => setTimeout(r, 120));
+                    await new Promise(r => setTimeout(r, 80));
                 }
                 if (results.length > 0) {
                     results.sort((a, b) => b.score - a.score);
                     sharedState.topTrendList = results;
-                    addBotLog(bot, `✅ [BẢNG TREND] Hoàn tất cập nhật bảng Trend: ${results.length}/${candidateSymbols.length} coin.`, "open", (isInitialOrEmpty || attempt > 1) ? null : "trend_progress_ok");
+                    if (!trendTableInitialized || trendTableHadError) {
+                        addBotLog(bot, `✅ [BẢNG TREND] Hoàn tất tạo bảng Trend: ${results.length}/${candidateSymbols.length} coin.`, "open");
+                        trendTableInitialized = true;
+                        trendTableHadError = false;
+                    }
                     return true;
                 }
                 throw new Error(`Không lấy được nến cho ${candidateSymbols.length} coin`);
             } catch (err) {
+                trendTableHadError = true;
                 addBotLog(bot, `⚠️ [BẢNG TREND] Lỗi tạo bảng Trend (Lần ${attempt}/${maxRetries}): ${err?.message || err}${attempt < maxRetries ? ' — Thử lại sau 2.5s...' : ''}`, "warn");
                 if (attempt < maxRetries) await new Promise(r => setTimeout(r, 2500));
             }
@@ -2427,25 +2459,74 @@ async function calcTrendIndicatorsForAll(maxRetries = 3) {
         addBotLog(bot, `❌ [BẢNG TREND] Thất bại sau ${maxRetries} lần thử (giữ dữ liệu cũ nếu có).`, "error", "trend_fail_all");
         return false;
     } catch (err) {
+        trendTableHadError = true;
         addBotLog(bot, `❌ [BẢNG TREND] Lỗi ngoại lệ: ${err?.message || err}`, "error", "trend_exception");
         return false;
     } finally { isCalculatingTrend = false; }
 }
 
 let isUpdatingMarketTables = false;
+let marketTablesInitialized = false;
+let marketTablesHadError = false;
+let lastMarketRestFetch = 0;
+
+function rebuildMarketTablesFromMaps() {
+    if (!sharedState.exchangeInfo || ticker24hMap.size === 0) return false;
+    const formatted24h = [];
+    const formattedFunding = [];
+    for (const [sym, t] of ticker24hMap.entries()) {
+        const info = sharedState.exchangeInfo[sym];
+        if (!info) continue;
+        const fr = liveMarkPrices.get(sym)?.fundingRate || 0;
+        const p = t.price || liveMarkPrices.get(sym)?.price || 0;
+        formatted24h.push({ symbol: sym, price: p, priceChangePercent: t.priceChangePercent || 0, leverage: info.maxLeverage });
+        formattedFunding.push({ symbol: sym, price: p, fundingRate: fr, absFunding: Math.abs(fr), leverage: info.maxLeverage });
+    }
+    if (formatted24h.length === 0) return false;
+    formatted24h.sort((a, b) => Math.abs(b.priceChangePercent) - Math.abs(a.priceChangePercent));
+    formattedFunding.sort((a, b) => b.absFunding - a.absFunding);
+    sharedState.top24hList = formatted24h;
+    sharedState.topFundingList = formattedFunding;
+    bot.botActivePositions.forEach(p => {
+        const wsInfo = liveMarkPrices.get(p.symbol);
+        if (wsInfo) {
+            p.fundingRate = wsInfo.fundingRate;
+            if (wsInfo.nextFundingTime > 0 && (!p.nextFundingTime || p.nextFundingTime <= 0)) p.nextFundingTime = wsInfo.nextFundingTime;
+        }
+    });
+    return true;
+}
+
 async function updateMarketDataTables(maxRetries = 3) {
-    if (isUpdatingMarketTables) return false;
+    if (isUpdatingMarketTables || !sharedState.exchangeInfo) return false;
+    const now = Date.now();
     const isInitialOrEmpty = sharedState.top24hList.length === 0 || sharedState.topFundingList.length === 0;
-    if (isRateLimited()) { addBotLog(bot, `⏳ [BẢNG 24H & FUNDING] Tạm hoãn do Rate Limit.`, "warn", "market_rl_wait"); return false; }
-    if (!isInitialOrEmpty && isApiSoftThrottled(API_LOW_SOFT_LIMIT)) { addBotLog(bot, `⏳ [BẢNG 24H & FUNDING] Tạm hoãn do ngưỡng hãm API (${API_LOW_SOFT_LIMIT}/1p).`, "warn", "market_soft_wait"); return false; }
-    if (!sharedState.exchangeInfo) { addBotLog(bot, `⏳ [BẢNG 24H & FUNDING] Đang chờ ExchangeInfo...`, "warn", "market_wait_exinfo"); return false; }
+    const wsFresh = (now - lastTickerWsUpdate < 180000) && ticker24hMap.size > 50 && liveMarkPrices.size > 50;
+
+    if (wsFresh && !isInitialOrEmpty) {
+        rebuildMarketTablesFromMaps();
+        return true;
+    }
+    if (wsFresh && isInitialOrEmpty && rebuildMarketTablesFromMaps()) {
+        if (!marketTablesInitialized || marketTablesHadError) {
+            addBotLog(bot, `✅ [BẢNG 24H & FUNDING] Đã tạo bảng thành công từ WebSocket: ${sharedState.top24hList.length} coin.`, "open");
+            marketTablesInitialized = true;
+            marketTablesHadError = false;
+        }
+        return true;
+    }
+
+    if (isRateLimited()) return false;
+    if (!isInitialOrEmpty && (isApiSoftThrottled(API_LOW_SOFT_LIMIT) || isSoftWeightPaused() || (now - lastMarketRestFetch < 120000))) return false;
 
     isUpdatingMarketTables = true;
     const reqPriority = isInitialOrEmpty ? 'NORMAL' : 'LOW';
     try {
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                addBotLog(bot, `📊 [BẢNG 24H & FUNDING] Đang tải Ticker 24h & PremiumIndex (Lần ${attempt}/${maxRetries})...`, "open", (isInitialOrEmpty || attempt > 1) ? null : "market_progress_start");
+                if (!marketTablesInitialized || marketTablesHadError || attempt > 1) {
+                    addBotLog(bot, `📊 [BẢNG 24H & FUNDING] Đang tải Ticker 24h & PremiumIndex (Lần ${attempt}/${maxRetries})...`, "open");
+                }
                 const [tickerRes, premiumRes] = await Promise.all([
                     binanceApi.get('/fapi/v1/ticker/24hr', { _apiPriority: reqPriority }),
                     binanceApi.get('/fapi/v1/premiumIndex', { _apiPriority: reqPriority })
@@ -2454,33 +2535,26 @@ async function updateMarketDataTables(maxRetries = 3) {
                 if (!Array.isArray(tickers) || tickers.length === 0 || !Array.isArray(premiums) || premiums.length === 0) {
                     throw new Error('Dữ liệu ticker/24hr hoặc premiumIndex rỗng');
                 }
-
-                const premMap = {};
+                lastMarketRestFetch = Date.now();
+                const tNow = Date.now();
                 premiums.forEach(p => {
                     const fr = parseFloat(p.lastFundingRate || 0), nextT = parseInt(p.nextFundingTime || 0, 10);
-                    premMap[p.symbol] = { fundingRate: fr, nextFundingTime: nextT };
                     const existingWs = liveMarkPrices.get(p.symbol);
-                    if (!existingWs) liveMarkPrices.set(p.symbol, { price: parseFloat(p.markPrice || 0), fundingRate: fr, nextFundingTime: nextT, time: Date.now() });
+                    if (!existingWs) liveMarkPrices.set(p.symbol, { price: parseFloat(p.markPrice || 0), fundingRate: fr, nextFundingTime: nextT, time: tNow });
                     else { if (nextT > 0) existingWs.nextFundingTime = nextT; existingWs.fundingRate = fr; }
                 });
-
-                const formatted24h = tickers.map(t => ({ symbol: t.symbol, price: parseFloat(t.lastPrice || 0), priceChangePercent: parseFloat(t.priceChangePercent || 0), leverage: sharedState.exchangeInfo?.[t.symbol]?.maxLeverage || 20 }));
-                const formattedFunding = tickers.map(t => { const fr = premMap[t.symbol]?.fundingRate || 0; return { symbol: t.symbol, price: parseFloat(t.lastPrice || 0), fundingRate: fr, absFunding: Math.abs(fr), leverage: sharedState.exchangeInfo?.[t.symbol]?.maxLeverage || 20 }; });
-                formatted24h.sort((a, b) => Math.abs(b.priceChangePercent) - Math.abs(a.priceChangePercent));
-                formattedFunding.sort((a, b) => b.absFunding - a.absFunding);
-                sharedState.top24hList = formatted24h;
-                sharedState.topFundingList = formattedFunding;
-
-                bot.botActivePositions.forEach(p => {
-                    if (premMap[p.symbol] !== undefined) {
-                        p.fundingRate = premMap[p.symbol].fundingRate;
-                        if (premMap[p.symbol].nextFundingTime > 0 && (!p.nextFundingTime || p.nextFundingTime <= 0)) p.nextFundingTime = premMap[p.symbol].nextFundingTime;
-                    } else if (liveMarkPrices.has(p.symbol)) p.fundingRate = liveMarkPrices.get(p.symbol).fundingRate;
+                tickers.forEach(t => {
+                    if (t.symbol) ticker24hMap.set(t.symbol, { price: parseFloat(t.lastPrice || 0), priceChangePercent: parseFloat(t.priceChangePercent || 0), time: tNow });
                 });
-
-                addBotLog(bot, `✅ [BẢNG 24H & FUNDING] Cập nhật thành công: ${formatted24h.length} coin (24h) & ${formattedFunding.length} coin (Funding).`, "open", (isInitialOrEmpty || attempt > 1) ? null : "market_progress_ok");
+                rebuildMarketTablesFromMaps();
+                if (!marketTablesInitialized || marketTablesHadError) {
+                    addBotLog(bot, `✅ [BẢNG 24H & FUNDING] Tạo bảng thành công: ${sharedState.top24hList.length} coin (24h) & ${sharedState.topFundingList.length} coin (Funding).`, "open");
+                    marketTablesInitialized = true;
+                    marketTablesHadError = false;
+                }
                 return true;
             } catch (err) {
+                marketTablesHadError = true;
                 const delayMs = 2000 * attempt;
                 addBotLog(bot, `⚠️ [BẢNG 24H & FUNDING] Lỗi tải bảng (Lần ${attempt}/${maxRetries}): ${err?.response?.data?.msg || err?.message || err}${attempt < maxRetries ? ` — Thử lại sau ${delayMs / 1000}s...` : ''}`, "warn");
                 if (attempt < maxRetries) await new Promise(r => setTimeout(r, delayMs));
@@ -2495,7 +2569,7 @@ async function fetchWithRetry(label, fn, maxRetries = 3, delayMs = 2000) {
     let lastErr = null;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            addBotLog(bot, `⏳ [KHỞI TẠO] Đang tải ${label} (Lần ${attempt}/${maxRetries})...`, "open");
+            if (attempt > 1) addBotLog(bot, `⏳ [KHỞI TẠO] Đang thử lại ${label} (Lần ${attempt}/${maxRetries})...`, "open");
             return await fn();
         } catch (err) {
             lastErr = err;
@@ -2509,22 +2583,21 @@ async function fetchWithRetry(label, fn, maxRetries = 3, delayMs = 2000) {
 async function init() {
     try {
         updatePinnedApiLog();
-        addBotLog(bot, "🚀 [KHỞI TẠO] Bắt đầu kết nối Binance & tạo bảng dữ liệu hệ thống...", "open");
+        addBotLog(bot, "🚀 [KHỞI TẠO] Đang kết nối Binance & khởi tạo bảng dữ liệu...", "open");
         await fetchWithRetry("CCXT Markets", async () => { recordApiRequest('/fapi/v1/exchangeInfo(ccxt)', 1); await bot.exchange.loadMarkets(); }, 3, 2000);
 
-        const info = await fetchWithRetry("ExchangeInfo (/fapi/v1/exchangeInfo)", async () => {
+        const info = await fetchWithRetry("ExchangeInfo", async () => {
             const res = await binanceApi.get('/fapi/v1/exchangeInfo', { _apiPriority: 'HIGH' });
             if (!Array.isArray(res?.data?.symbols)) throw new Error("ExchangeInfo không hợp lệ");
             return res;
         }, 3, 2000);
 
-        const brk = await fetchWithRetry("LeverageBracket (/fapi/v1/leverageBracket)", async () => {
+        const brk = await fetchWithRetry("LeverageBracket", async () => {
             const res = await binancePrivate(bot, '/fapi/v1/leverageBracket', 'GET', {}, 'HIGH');
             if (!Array.isArray(res)) throw new Error("LeverageBracket không phải mảng");
             return res;
         }, 3, 2000);
 
-        addBotLog(bot, "⏳ [BẢNG EXCHANGE INFO] Đang tạo bảng thông số các cặp coin...", "open");
         const temp = {};
         info.data.symbols.forEach(s => {
             if (s.status !== 'TRADING') return;
@@ -2542,43 +2615,29 @@ async function init() {
             };
         });
         sharedState.exchangeInfo = temp;
-        addBotLog(bot, `✅ [BẢNG EXCHANGE INFO] Đã tạo xong bảng thông số cho ${Object.keys(temp).length} cặp TRADING.`, "open");
-
-        try {
-            const premRes = await fetchWithRetry("PremiumIndex (/fapi/v1/premiumIndex)", async () => {
-                const r = await binanceApi.get('/fapi/v1/premiumIndex', { _apiPriority: 'HIGH' });
-                if (!Array.isArray(r?.data)) throw new Error("PremiumIndex không hợp lệ");
-                return r;
-            }, 3, 1500);
-            const nowPrem = Date.now();
-            premRes.data.forEach(p => liveMarkPrices.set(p.symbol, { price: parseFloat(p.markPrice || 0), fundingRate: parseFloat(p.lastFundingRate || 0), nextFundingTime: parseInt(p.nextFundingTime || 0, 10), time: nowPrem }));
-            addBotLog(bot, `✅ [BẢNG MARK PRICE] Đã nạp ${premRes.data.length} mã MarkPrice & Funding ban đầu.`, "open");
-        } catch (errPrem) {
-            addBotLog(bot, `⚠️ [BẢNG MARK PRICE] Không nạp được PremiumIndex ban đầu (${errPrem.message}), sẽ cập nhật qua WebSocket.`, "warn");
-        }
+        addBotLog(bot, `✅ [BẢNG EXCHANGE INFO] Đã nạp ${Object.keys(temp).length} cặp TRADING.`, "open");
 
         loadSettingsFromFile();
         loadPositionsFromFile();
-        addBotLog(bot, "🔍 [RESTORE] Đang quét & đồng bộ vị thế trên Binance Futures...", "open");
         await restorePositionsFromExchange(bot);
         for (let [key, pos] of Array.from(bot.botActivePositions.entries())) if (pos.isBotOpened !== true) bot.botActivePositions.delete(key);
         savePositionsToFile();
         updatePermanentBlacklist();
+
         startMarkPriceStream();
+        startTickerStream();
         await startUserDataStream(bot);
         await syncPositionsWithExchange();
-
-        addBotLog(bot, "📊 [BẢNG DỮ LIỆU] Đang tạo bảng Top 24h & Top Funding...", "open");
         await updateMarketDataTables(3);
-        addBotLog(bot, "⚡ [TREND ENGINE] Đang tạo bảng dữ liệu Top Trend...", "open");
         await calcTrendIndicatorsForAll(3);
+        await getCachedAccount(bot, 0, 'HIGH').catch(() => {});
 
-        await new Promise(r => setTimeout(r, 1000));
+        await new Promise(r => setTimeout(r, 800));
         bot.status.isReady = true;
-        addBotLog(bot, "✅ [HOÀN TẤT KHỞI TẠO] Tất cả bảng dữ liệu đã được tạo & hệ thống đã sẵn sàng!", "open");
+        addBotLog(bot, "✅ [SẴN SÀNG] Đã tạo xong toàn bộ bảng dữ liệu & bot sẵn sàng giao dịch!", "open");
         priceMonitor(bot);
     } catch (e) {
-        addBotLog(bot, `❌ [LỖI KHỞI TẠO] ${e?.message || e}. Thử khởi tạo lại sau 5s...`, "error");
+        addBotLog(bot, `❌ [LỖI KHỞI TẠO] ${e?.message || e}. Thử lại sau 5s...`, "error");
         setTimeout(init, 5000);
     }
 }
@@ -2591,10 +2650,10 @@ setInterval(() => {
     bot.botActivePositions.forEach(p => { if (p && p.isBotOpened === true && !p.isClosing) updatePositionFundingState(p); });
 }, 1000);
 
-setInterval(async () => { if (bot.status.isReady) await checkMarginLimits(bot); }, 2000);
-setInterval(async () => { if (bot.status.isReady) await calcTrendIndicatorsForAll(3); }, 12000);
-setInterval(async () => { if (bot.status.isReady) await syncPositionsWithExchange(); }, 15000);
-setInterval(async () => { if (sharedState.exchangeInfo) await updateMarketDataTables(3); }, 20000);
+setInterval(async () => { if (bot.status.isReady) await checkMarginLimits(bot); }, 3000);
+setInterval(async () => { if (bot.status.isReady) await calcTrendIndicatorsForAll(3); }, 25000);
+setInterval(async () => { if (bot.status.isReady) await syncPositionsWithExchange(); }, 20000);
+setInterval(async () => { if (sharedState.exchangeInfo) await updateMarketDataTables(3); }, 15000);
 
 let isFetchingCandidates = false, candidatesFailCount = 0, candidatesInitialized = false;
 function fetchCandidatesTable(retryAttempt = 0) {
@@ -2611,7 +2670,7 @@ function fetchCandidatesTable(retryAttempt = 0) {
                 sharedState.candidatesList = parsed.live;
                 if (!candidatesInitialized || candidatesFailCount > 0) {
                     candidatesInitialized = true; candidatesFailCount = 0;
-                    addBotLog(bot, `✅ [BẢNG VOL 9000] Đã kết nối & cập nhật bảng dữ liệu Vol (${sharedState.candidatesList.length} coin).`, "open", "cand_ok_log");
+                    addBotLog(bot, `✅ [BẢNG VOL 9000] Đã lấy dữ liệu Vol thành công (${sharedState.candidatesList.length} coin).`, "open");
                 }
             } catch (e) {
                 candidatesFailCount++;
@@ -2636,7 +2695,11 @@ setInterval(async () => {
     if (isScanning) return;
     isScanning = true;
     try {
-        if (!bot.status.isReady || !bot.botSettings.isRunning || bot.isPnlPaused || isRateLimited()) return;
+        if (!bot.status.isReady || !bot.botSettings.isRunning || bot.isPnlPaused) return;
+        if (isRateLimited()) {
+            addBotLog(bot, `⏸️ [QUÉT LỆNH] Đang tạm ngừng mở lệnh do Rate Limit (còn ${Math.ceil((rateLimitBannedUntil - Date.now()) / 1000)}s).`, "warn", "scan_rl_block");
+            return;
+        }
         await checkMarginLimits(bot);
         if (!bot.botSettings.isRunning || bot.isMarginProtected) return;
         if (bot.antiLiquidationCooldownUntil && Date.now() < bot.antiLiquidationCooldownUntil) return;
@@ -2648,12 +2711,26 @@ setInterval(async () => {
         bot.botActivePositions.forEach(p => { const m = p.modeName === 'fd' ? 'funding' : (p.modeName || 'vol'); if (pairCountByMode[m]) pairCountByMode[m].add(p.symbol); });
         openingSymbols.forEach((m, sym) => { const normM = m === 'fd' ? 'funding' : (m || 'vol'); if (pairCountByMode[normM]) pairCountByMode[normM].add(sym); });
 
-        const canOpenSym = (sym, cooldownMs = 5000) => {
-            if (sharedState.blackList[sym] || sharedState.permanentBlacklist[sym]) return false;
+        const normalizeSym = (raw) => {
+            let s = String(raw || '').trim().toUpperCase().replace('/', '');
+            if (s && !s.endsWith('USDT') && !s.endsWith('BUSD') && !sharedState.exchangeInfo?.[s]) s += 'USDT';
+            return s;
+        };
+
+        const canOpenSym = (sym, cooldownMs = 5000, logBlock = false) => {
+            if (!sym || !sharedState.exchangeInfo?.[sym]) return false;
+            if (sharedState.blackList[sym]) return false;
+            if (sharedState.permanentBlacklist[sym]) {
+                if (logBlock) addBotLog(bot, `⏭️ [BỎ QUA ${sym}] Đạt điều kiện nhưng đòn bẩy ${sharedState.exchangeInfo[sym].maxLeverage}x < minLev ${bot.botSettings.minLev}x.`, "warn", `skip_lev_${sym}`);
+                return false;
+            }
             if (uniqueActiveSymbols.has(sym) || openingSymbols.has(sym) || sharedState.pendingOrders.has(sym)) return false;
-            if (exchangeSymbolsWithPosition.has(sym) && !bot.botActivePositions.has(`${sym}_LONG`) && !bot.botActivePositions.has(`${sym}_SHORT`)) return false;
+            if (exchangeSymbolsWithPosition.has(sym) && !bot.botActivePositions.has(`${sym}_LONG`) && !bot.botActivePositions.has(`${sym}_SHORT`)) {
+                if (logBlock) addBotLog(bot, `⏭️ [BỎ QUA ${sym}] Đạt điều kiện nhưng đang có vị thế thủ công trên sàn.`, "warn", `skip_manual_${sym}`);
+                return false;
+            }
             if (Date.now() - (symbolOpenCooldown.get(sym) || 0) < cooldownMs) return false;
-            return !!sharedState.exchangeInfo?.[sym];
+            return true;
         };
 
         const reserveSym = (sym, mode) => {
@@ -2666,19 +2743,18 @@ setInterval(async () => {
         if (bot.botSettings.enableScanTrend && pairCountByMode['trend'].size < maxPosSetting) {
             for (const item of sharedState.topTrendList) {
                 const tradeSide = item.isFullLong ? 'LONG' : (item.isFullShort ? 'SHORT' : null);
-                if (!tradeSide || !canOpenSym(item.symbol, 15000)) continue;
-                reserveSym(item.symbol, 'trend');
-                await openPositionSingle(bot, item.symbol, tradeSide, 'trend', `| EMA(5m): ${item.ema10.toFixed(4)}/${item.ema25.toFixed(4)} | ST(1m): ${item.st1mVal.toFixed(4)} | Biến động: ${item.volatilityText}`, { ema10: item.ema10, ema25: item.ema25, st1m: item.st1mVal, st3m: item.st3mVal }, item.volatilityText);
+                const sym = normalizeSym(item.symbol);
+                if (!tradeSide || !canOpenSym(sym, 15000, true)) continue;
+                reserveSym(sym, 'trend');
+                await openPositionSingle(bot, sym, tradeSide, 'trend', `| EMA(5m): ${item.ema10.toFixed(4)}/${item.ema25.toFixed(4)} | ST(1m): ${item.st1mVal.toFixed(4)} | Biến động: ${item.volatilityText}`, { ema10: item.ema10, ema25: item.ema25, st1m: item.st1mVal, st3m: item.st3mVal }, item.volatilityText);
                 return;
             }
         }
 
         if (bot.botSettings.enableScanName && bot.botSettings.scanNamesInput) {
             for (let rn of bot.botSettings.scanNamesInput.split(',')) {
-                let sym = rn.trim().toUpperCase();
-                if (!sym) continue;
-                if (!sym.endsWith('USDT') && !sym.endsWith('BUSD')) sym += 'USDT';
-                if (!canOpenSym(sym, 5000)) continue;
+                const sym = normalizeSym(rn);
+                if (!canOpenSym(sym, 5000, true)) continue;
                 reserveSym(sym, 'name');
                 await openPositionPair(bot, sym, 'name', `| CHỌN THEO TÊN`);
                 return;
@@ -2688,9 +2764,10 @@ setInterval(async () => {
         if (bot.botSettings.enableScanFunding && pairCountByMode['funding'].size < maxPosSetting) {
             const minFdSetting = (bot.botSettings.minFd !== undefined ? bot.botSettings.minFd : 1.0) / 100;
             for (const item of sharedState.topFundingList) {
-                if (item.absFunding < minFdSetting || !canOpenSym(item.symbol, 5000)) continue;
-                reserveSym(item.symbol, 'funding');
-                await openPositionPair(bot, item.symbol, 'funding', `| FUNDING: ${(item.fundingRate * 100).toFixed(4)}%`);
+                const sym = normalizeSym(item.symbol);
+                if (item.absFunding < minFdSetting || !canOpenSym(sym, 5000, false)) continue;
+                reserveSym(sym, 'funding');
+                await openPositionPair(bot, sym, 'funding', `| FUNDING: ${(item.fundingRate * 100).toFixed(4)}%`);
                 return;
             }
         }
@@ -2698,9 +2775,10 @@ setInterval(async () => {
         if (bot.botSettings.enableScan24h && pairCountByMode['24h'].size < maxPosSetting) {
             const min24hSetting = bot.botSettings.min24h !== undefined ? bot.botSettings.min24h : 0.0;
             for (const item of sharedState.top24hList) {
-                if (Math.abs(item.priceChangePercent) < min24hSetting || !canOpenSym(item.symbol, 5000)) continue;
-                reserveSym(item.symbol, '24h');
-                await openPositionPair(bot, item.symbol, '24h', `| 24H CHANGE: ${item.priceChangePercent.toFixed(2)}%`);
+                const sym = normalizeSym(item.symbol);
+                if (Math.abs(item.priceChangePercent) < min24hSetting || !canOpenSym(sym, 5000, false)) continue;
+                reserveSym(sym, '24h');
+                await openPositionPair(bot, sym, '24h', `| 24H CHANGE: ${item.priceChangePercent.toFixed(2)}%`);
                 return;
             }
         }
@@ -2708,10 +2786,11 @@ setInterval(async () => {
         if (bot.botSettings.enableScanVol !== false && pairCountByMode['vol'].size < maxPosSetting) {
             const minScanVol = bot.botSettings.minVol || 7;
             for (const c of sharedState.candidatesList) {
+                const sym = normalizeSym(c.symbol);
                 const m1 = parseFloat(c.c1 ?? c.m1 ?? c.v1 ?? 0), m5 = parseFloat(c.c5 ?? c.m5 ?? c.v5 ?? 0);
-                if (!SCAN_CONFIG.THUONG.some(tf => Math.abs(tf === 'M1' ? m1 : m5) >= minScanVol) || !canOpenSym(c.symbol, 5000)) continue;
-                reserveSym(c.symbol, 'vol');
-                await openPositionPair(bot, c.symbol, 'vol', `| M1: ${m1} M5: ${m5}`);
+                if (!SCAN_CONFIG.THUONG.some(tf => Math.abs(tf === 'M1' ? m1 : m5) >= minScanVol) || !canOpenSym(sym, 5000, true)) continue;
+                reserveSym(sym, 'vol');
+                await openPositionPair(bot, sym, 'vol', `| M1: ${m1} M5: ${m5}`);
                 return;
             }
         }
@@ -2719,3 +2798,4 @@ setInterval(async () => {
 }, 250);
 
 appServer.listen(PORT, () => console.log(`🚀 [LUFFY BOT] Đã chạy trên port ${PORT}`));
+
