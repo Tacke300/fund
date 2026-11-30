@@ -1656,7 +1656,7 @@ setInterval(() => {
 }, 2000);
 
 function checkAndAddBlacklist(symbol) {
-    sharedState.blackList[symbol] = Date.now() + (5 * 60 * 1000);
+    sharedState.blackList[symbol] = Date.now() + (1 * 60 * 1000);
 }
 
 async function cleanRemainingDustPosition(botInst, symbol, side) {
