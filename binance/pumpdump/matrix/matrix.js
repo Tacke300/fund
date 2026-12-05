@@ -20,11 +20,11 @@ const TREND_INDICATOR_CONFIG = {
     EMA_TF: '5m',
     ST_ATR_PERIOD: 5,
     ST_MULTIPLIER: 3.0,
-    ST_TF_1: '3m',
-    ST_TF_2: '5m',
+    ST_TF_1: '1m',
+    ST_TF_2: '3m',
     BREAKOUT_LOOKBACK: 10,
     BREAKOUT_TF: '1m',
-    MIN_VOLATILITY_PCT: 1.0
+    MIN_VOLATILITY_PCT: 2.0
 };
 
 const SCAN_CONFIG = {
